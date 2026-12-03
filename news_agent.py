@@ -81,16 +81,40 @@ def build_chain():
 
 CHAIN = []
 
+
 def chat(prompt):
     for client, model in CHAIN:
         for attempt in range(2):
             try:
                 r = client.chat.completions.create(
-                    model=model, temperature=0.3, max_tokens=500,
-                    messages=[{"role": "user", "content": prompt}])
-                out = re.sub(r"<think>.*?</think>", "", r.choices[0].message.content or "",
-                             flags=re.S).strip()
+                    model=model,
+                    temperature=0.3,
+                    max_tokens=500,
+                    messages=[
+                        {"role": "user", "content": prompt}
+                    ]
+                )
+
+                out = re.sub(
+                    r"<think>.*?</think>",
+                    "",
+                    r.choices[0].message.content or "",
+                    flags=re.S
+                ).strip()
+
                 if len(out.split()) >= 40:
                     time.sleep(PACE_SECONDS)
                     return out
+
                 break
+
+            except Exception as e:
+                print(f"LLM error ({model}): {str(e)[:120]}")
+
+                if "429" in str(e) or "rate" in str(e).lower():
+                    time.sleep(20 * (attempt + 1))
+                    continue
+
+                break
+
+    return None
