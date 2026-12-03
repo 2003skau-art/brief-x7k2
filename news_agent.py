@@ -1,119 +1,96 @@
-import os, re, asyncio, subprocess, datetime, email.utils, shutil
-import feedparser, edge_tts
-from openai import OpenAI
+import os, re, sys, time, shutil, subprocess, difflib, datetime, email.utils, random
+from itertools import zip_longest
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 from xml.sax.saxutils import escape
+import asyncio, requests, feedparser, edge_tts, trafilatura
+from openai import OpenAI
 
-FEEDS = {
-    "World": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "India": "https://www.thehindu.com/news/national/feeder/default.rss",
-    "Politics": "https://feeds.bbci.co.uk/news/politics/rss.xml",
-    "Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
-    "Markets": "https://www.livemint.com/rss/markets",
-    "Technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
-    "AI": "https://techcrunch.com/category/artificial-intelligence/feed/",
-    "Science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
-    "Space": "https://www.space.com/feeds/all",
-    "Health": "https://feeds.bbci.co.uk/news/health/rss.xml",
-    "Climate": "https://www.theguardian.com/environment/climate-crisis/rss",
-    "Sports": "https://feeds.bbci.co.uk/sport/rss.xml",
-    "Cricket": "https://www.espncricinfo.com/rss/content/story/feeds/0.xml",
-    "Entertainment": "https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml",
-    "Education": "https://www.thehindu.com/education/feeder/default.rss",
-    "Startups": "https://techcrunch.com/category/startups/feed/",
-}
-STORIES_PER_CAT = 2
+# ================= CONFIG =================
+TZ = ZoneInfo("Asia/Kolkata")
+TARGET_MIN = 28                 # stop adding stories at this measured length
+MIN_OK_MIN, MAX_OK_MIN = 18, 40 # outside this range the run fails (no publish)
 WORDS_PER_STORY = 130
-VOICE = "en-IN-NeerjaNeural"
-BASE = os.environ["SITE_URL"].rstrip("/")
+MAX_AGE_HOURS = 36
+KEEP_EPISODES = 7
+PACE_SECONDS = 6                # pause between LLM calls (free-tier rate limits)
+VOICES = ["en-IN-NeerjaNeural", "en-IN-PrabhatNeural"]
+UA = "Mozilla/5.0 (compatible; PersonalNewsBriefing/1.0)"
 
-openrouter = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=os.environ["OPENROUTER_API_KEY"])
-groq = OpenAI(base_url="https://api.groq.com/openai/v1", api_key=os.environ["GROQ_API_KEY"])
+TOKEN = os.environ["FEED_TOKEN"]
+BASE = os.environ["SITE_URL"].rstrip("/") + "/" + TOKEN
+SITE = os.path.join("site", TOKEN)
+
+# Order here = priority for de-duplication (specific categories first)
+HINDU = "https://www.thehindu.com/"
+IE = "https://indianexpress.com/section/"
+FEEDS = {
+    "India": [HINDU + "news/national/feeder/default.rss", IE + "india/feed/"],
+    "Politics": [IE + "political-pulse/feed/"],
+    "Economy": [IE + "business/economy/feed/", "https://www.livemint.com/rss/economy"],
+    "Markets": ["https://www.livemint.com/rss/markets", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"],
+    "Karnataka": [HINDU + "news/national/karnataka/feeder/default.rss", IE + "cities/bangalore/feed/"],
+    "Technology": [IE + "technology/feed/", HINDU + "sci-tech/technology/feeder/default.rss"],
+    "Science": [HINDU + "sci-tech/science/feeder/default.rss", IE + "technology/science/feed/"],
+    "Cricket": [HINDU + "sport/cricket/feeder/default.rss", IE + "sports/cricket/feed/"],
+    "Education": [HINDU + "education/feeder/default.rss", IE + "education/feed/"],
+    "Health": [HINDU + "sci-tech/health/feeder/default.rss", IE + "lifestyle/health/feed/"],
+    "Business": [HINDU + "business/feeder/default.rss", IE + "business/feed/"],
+    "World": ["https://feeds.bbci.co.uk/news/world/rss.xml", "https://www.aljazeera.com/xml/rss/all.xml"],
+    "Global technology": ["https://techcrunch.com/category/artificial-intelligence/feed/", "https://www.theverge.com/rss/index.xml"],
+}
+PLAY_ORDER = list(FEEDS)
+GLOBAL = {"World", "Global technology"}
+INDIA_SHARE = 0.80
+LABEL = {"India": "National headlines", "Politics": "Indian politics", "Economy": "The Indian economy", "Markets": "Financial markets", "Karnataka": "Karnataka and Bengaluru", "Technology": "Technology in India", "Science": "Science and space", "Cricket": "Cricket", "Education": "Education and careers", "Health": "Health", "Business": "Business news", "World": "International headlines", "Global technology": "Global technology and artificial intelligence"}
+INDIA_RE = re.compile(r"\b(?:India(?:n|ns)?|Bharat|Bengaluru|Bangalore|Karnataka|Delhi|Mumbai|Chennai|Hyderabad|Kolkata|RBI|SEBI|ISRO|BCCI|IPL|rupees|Lok Sabha|Rajya Sabha|Modi|Kerala|Tamil Nadu|Maharashtra|Gujarat|Punjab|Rajasthan|Uttar Pradesh|Bihar|Odisha|Assam|Telangana|Andhra Pradesh|Kashmir|Haryana|Madhya Pradesh|West Bengal|Chhattisgarh|Jharkhand|Goa|Uttarakhand|Himachal Pradesh|Manipur|Meghalaya|Mizoram|Nagaland|Tripura|Sikkim|Arunachal Pradesh)\b", re.I)
+BANNED = re.compile(r"\b(?:that is because|this is because|it is important to note that|this comes at a time when|in a significant development|furthermore|moreover|it remains to be seen|moving on to|this highlights the importance of|in conclusion)\b", re.I)
+RECENT = []
+
+# Add words the voice mispronounces here
+PRON = {"ISRO": "I S R O", "RBI": "R B I", "SEBI": "Sebi", "NSE": "N S E", "BSE": "B S E",
+        "GDP": "G D P", "AI": "A I", "UPI": "U P I", "IPL": "I P L", "BCCI": "B C C I",
+        "NASA": "Nasa", "WHO": "W H O"}
+
+# ================= LLM (free tiers, auto-discovered models) =================
+groq = OpenAI(base_url="https://api.groq.com/openai/v1",
+              api_key=os.environ["GROQ_API_KEY"], timeout=60)
+orr = OpenAI(base_url="https://openrouter.ai/api/v1",
+             api_key=os.environ["OPENROUTER_API_KEY"], timeout=90)
+
+def build_chain():
+    chain = []
+    try:
+        avail = {m.id for m in groq.models.list().data}
+        for m in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+            if m in avail:
+                chain.append((groq, m))
+    except Exception as e:
+        print("Groq model list failed:", e)
+    try:
+        data = requests.get("https://openrouter.ai/api/v1/models", timeout=30).json()["data"]
+        free = [m for m in data if m["id"].endswith(":free")]
+        pref = ("llama", "gemma", "qwen", "mistral", "deepseek")
+        free.sort(key=lambda m: (not any(p in m["id"] for p in pref),
+                                 -(m.get("context_length") or 0)))
+        chain += [(orr, m["id"]) for m in free[:4]]
+    except Exception as e:
+        print("OpenRouter model list failed:", e)
+    print("LLM chain:", [m for _, m in chain])
+    return chain
+
+CHAIN = []
 
 def chat(prompt):
-    for client, model in [(openrouter, "meta-llama/llama-3.3-70b-instruct"),
-                          (groq, "llama-3.3-70b-versatile")]:
-        try:
-            r = client.chat.completions.create(
-                model=model, temperature=0.4,
-                messages=[{"role": "user", "content": prompt}])
-            return r.choices[0].message.content.strip()
-        except Exception as e:
-            print("LLM failed, trying fallback:", e)
-    raise RuntimeError("All LLM providers failed")
-
-def fetch(url):
-    entries = feedparser.parse(url).entries[:STORIES_PER_CAT + 3]
-    return "\n".join(
-        f"- {e.title}: {re.sub('<[^>]+>', '', e.get('summary', ''))[:600]}" for e in entries)
-
-def script_for(cat, raw):
-    prompt = f"""You are a radio news anchor. Category: {cat}.
-From the items below, pick the {STORIES_PER_CAT} most important distinct stories.
-Write each as a spoken segment of about {WORDS_PER_STORY} words: a hook, key facts, why it matters.
-Use only facts present in the items. Plain spoken English, no markdown, no bullet points.
-Separate segments with a line containing only ###.
-
-{raw}"""
-    return [s.strip() for s in chat(prompt).split("###") if s.strip()]
-
-async def tts(text, path):
-    await edge_tts.Communicate(text, VOICE).save(path)
-
-def build_site(mp3, title):
-    os.makedirs("site", exist_ok=True)
-    shutil.copy(mp3, "site/latest.mp3")
-    size = os.path.getsize(mp3)
-    secs = int(float(subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "csv=p=0", mp3]).strip()))
-    stamp = datetime.date.today().isoformat()
-    pub = email.utils.format_datetime(datetime.datetime.now(datetime.timezone.utc))
-    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
-<channel>
-  <title>My Daily Briefing</title>
-  <link>{BASE}</link>
-  <language>en</language>
-  <description>Personal daily news audio briefing</description>
-  <itunes:author>Me</itunes:author>
-  <itunes:explicit>false</itunes:explicit>
-  <itunes:block>Yes</itunes:block>
-  <item>
-    <title>{escape(title)}</title>
-    <guid isPermaLink="false">news-{stamp}</guid>
-    <pubDate>{pub}</pubDate>
-    <enclosure url="{BASE}/latest.mp3?d={stamp}" length="{size}" type="audio/mpeg"/>
-    <itunes:duration>{secs}</itunes:duration>
-  </item>
-</channel>
-</rss>"""
-    open("site/feed.xml", "w").write(xml)
-    print(f"Episode length: {secs/60:.1f} min")
-
-async def main():
-    today = datetime.date.today().strftime("%A, %d %B %Y")
-    parts = [f"Good morning. This is your daily briefing for {today}. Let's begin."]
-    for cat, url in FEEDS.items():
-        try:
-            segs = script_for(cat, fetch(url))
-        except Exception as e:
-            print("skip", cat, e)
-            continue
-        parts.append(f"{cat}.")
-        parts.extend(segs)
-    parts.append("That's all for today. Have a great day.")
-
-    files = []
-    for i, t in enumerate(parts):
-        p = f"part_{i:03d}.mp3"
-        await tts(t, p)
-        files.append(p)
-
-    with open("list.txt", "w") as f:
-        f.writelines(f"file '{p}'\n" for p in files)
-    out = "briefing.mp3"
-    subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
-                    "-ac", "1", "-b:a", "64k", out], check=True)
-    build_site(out, f"News {today}")
-
-asyncio.run(main())
+    for client, model in CHAIN:
+        for attempt in range(2):
+            try:
+                r = client.chat.completions.create(
+                    model=model, temperature=0.3, max_tokens=500,
+                    messages=[{"role": "user", "content": prompt}])
+                out = re.sub(r"<think>.*?</think>", "", r.choices[0].message.content or "",
+                             flags=re.S).strip()
+                if len(out.split()) >= 40:
+                    time.sleep(PACE_SECONDS)
+                    return out
+                break
