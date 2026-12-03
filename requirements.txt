@@ -1,4 +1,6 @@
-openai
+requests
 feedparser
 edge-tts
-requests
+trafilatura
+openai
+piper-tts
