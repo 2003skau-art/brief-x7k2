@@ -46,16 +46,42 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements.txt
-          pip install piper-tts || true
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install piper-tts || true
+
+      - name: Verify Python dependencies
+        run: |
+          python -c "import requests, feedparser, edge_tts, trafilatura, openai; print('All required dependencies available')"
 
       - name: Run news agent
-        run: python news_agent.py
+        run: python -u news_agent.py
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           FEED_TOKEN: ${{ secrets.FEED_TOKEN }}
           SITE_URL: ${{ vars.SITE_URL }}
+
+      - name: Verify generated podcast
+        env:
+          FEED_TOKEN: ${{ secrets.FEED_TOKEN }}
+        run: |
+          if [ ! -d site ]; then
+            echo "::error::News agent did not create the site directory"
+            exit 1
+          fi
+
+          if [ ! -s "site/$FEED_TOKEN/latest.mp3" ]; then
+            echo "::error::Podcast audio was not generated"
+            exit 1
+          fi
+
+          if [ ! -s "site/$FEED_TOKEN/feed.xml" ]; then
+            echo "::error::Podcast RSS feed was not generated"
+            exit 1
+          fi
+
+          echo "Podcast and RSS feed generated successfully"
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
