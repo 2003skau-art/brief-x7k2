@@ -3,7 +3,7 @@ name: daily-news
 
 on:
   schedule:
-    - cron: "0 21 * * *"
+    - cron: "0,30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,6 @@ permissions:
   pages: write
   id-token: write
   issues: write
-  actions: write
 
 concurrency:
   group: daily-news
@@ -26,35 +25,149 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
 
+    env:
+      TZ: Asia/Kolkata
+      PYTHONUNBUFFERED: "1"
+
     steps:
+      - name: Check if today's podcast exists
+        id: check
+        env:
+          FEED_TOKEN: ${{ secrets.FEED_TOKEN }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import time
+          import datetime
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          from zoneinfo import ZoneInfo
+
+          now = datetime.datetime.now(
+              ZoneInfo("Asia/Kolkata")
+          )
+
+          today = now.strftime("%Y-%m-%d")
+          expected_guid = f"news-{today}"
+
+          token = os.environ["FEED_TOKEN"]
+          site = os.environ["SITE_URL"].rstrip("/")
+
+          if not token or not site:
+              raise SystemExit("Missing configuration")
+
+          required = True
+
+          manual = (
+              os.environ.get("GITHUB_EVENT_NAME")
+              == "workflow_dispatch"
+          )
+
+          if not manual and (now.hour, now.minute) < (2, 30):
+              required = False
+              print("Waiting until 2:30 AM IST")
+
+          if required:
+              try:
+                  url = (
+                      f"{site}/{token}/feed.xml"
+                      f"?check={int(time.time())}"
+                  )
+
+                  with urllib.request.urlopen(
+                      url, timeout=15
+                  ) as response:
+                      root = ET.fromstring(response.read())
+
+                  for item in root.findall("./channel/item"):
+                      if item.findtext("guid") != expected_guid:
+                          continue
+
+                      enclosure = item.find("enclosure")
+
+                      if enclosure is None:
+                          continue
+
+                      audio_url = enclosure.get("url", "")
+
+                      if not audio_url.startswith(
+                          f"{site}/{token}/"
+                      ):
+                          continue
+
+                      request = urllib.request.Request(
+                          audio_url,
+                          method="HEAD"
+                      )
+
+                      with urllib.request.urlopen(
+                          request, timeout=15
+                      ) as audio:
+                          size = int(
+                              audio.headers.get(
+                                  "Content-Length", "0"
+                              )
+                          )
+
+                          if audio.status == 200 and size > 1000:
+                              required = False
+                              print(
+                                  "Today's podcast already published"
+                              )
+                              break
+
+              except Exception:
+                  print(
+                      "Published podcast unavailable. "
+                      "Generation will be attempted."
+                  )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(
+                  f"required={str(required).lower()}\n"
+              )
+
+          print("Generation required:", required)
+          PY
+
       - name: Checkout repository
+        if: steps.check.outputs.required == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: steps.check.outputs.required == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Validate Python syntax
+        if: steps.check.outputs.required == 'true'
         run: python -m py_compile news_agent.py
 
       - name: Install FFmpeg
+        if: steps.check.outputs.required == 'true'
+        timeout-minutes: 5
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
       - name: Install dependencies
+        if: steps.check.outputs.required == 'true'
+        timeout-minutes: 5
         run: |
-          python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -m pip install piper-tts || true
 
       - name: Verify Python dependencies
+        if: steps.check.outputs.required == 'true'
         run: |
-          python -c "import requests, feedparser, edge_tts, trafilatura, openai; print('All required dependencies available')"
+          python -c "import requests, feedparser, edge_tts, trafilatura, openai; print('Dependencies verified')"
 
       - name: Run news agent
+        if: steps.check.outputs.required == 'true'
+        timeout-minutes: 30
         run: python -u news_agent.py
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -63,47 +176,106 @@ jobs:
           SITE_URL: ${{ vars.SITE_URL }}
 
       - name: Verify generated podcast
+        if: steps.check.outputs.required == 'true'
         env:
           FEED_TOKEN: ${{ secrets.FEED_TOKEN }}
         run: |
-          if [ ! -d site ]; then
-            echo "::error::News agent did not create the site directory"
+          set -e
+
+          AUDIO="site/$FEED_TOKEN/latest.mp3"
+          FEED="site/$FEED_TOKEN/feed.xml"
+
+          if [ ! -s "$AUDIO" ]; then
+            echo "::error::Podcast audio missing"
             exit 1
           fi
 
-          if [ ! -s "site/$FEED_TOKEN/latest.mp3" ]; then
-            echo "::error::Podcast audio was not generated"
+          if [ ! -s "$FEED" ]; then
+            echo "::error::RSS feed missing"
             exit 1
           fi
 
-          if [ ! -s "site/$FEED_TOKEN/feed.xml" ]; then
-            echo "::error::Podcast RSS feed was not generated"
-            exit 1
-          fi
+          ffprobe -v error \
+            -show_entries format=duration \
+            -of default=noprint_wrappers=1 \
+            "$AUDIO"
 
-          echo "Podcast and RSS feed generated successfully"
+          python - <<'PY'
+          import os
+          import datetime
+          import xml.etree.ElementTree as ET
+          from zoneinfo import ZoneInfo
+
+          token = os.environ["FEED_TOKEN"]
+          path = f"site/{token}/feed.xml"
+
+          root = ET.parse(path).getroot()
+
+          today = datetime.datetime.now(
+              ZoneInfo("Asia/Kolkata")
+          ).strftime("%Y-%m-%d")
+
+          expected = f"news-{today}"
+
+          items = root.findall("./channel/item")
+
+          if not items:
+              raise SystemExit("RSS feed has no episodes")
+
+          if not any(
+              item.findtext("guid") == expected
+              for item in items
+          ):
+              raise SystemExit("Today's episode is missing")
+
+          print("Podcast and RSS validation passed")
+          PY
 
       - name: Upload GitHub Pages artifact
+        if: steps.check.outputs.required == 'true'
         uses: actions/upload-pages-artifact@v3
+        timeout-minutes: 5
         with:
           path: site
 
       - name: Deploy to GitHub Pages
+        if: steps.check.outputs.required == 'true'
         id: deploy
         uses: actions/deploy-pages@v4
+        timeout-minutes: 5
 
-      - name: Open issue on failure
+      - name: Report successful publication
+        if: success() && steps.check.outputs.required == 'true'
+        run: |
+          echo "## Podcast published successfully" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published at: $(date '+%d-%m-%Y %I:%M %p %Z')" >> "$GITHUB_STEP_SUMMARY"
+          echo "Further scheduled runs will check and skip generation." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report skipped generation
+        if: success() && steps.check.outputs.required == 'false'
+        run: |
+          echo "## No generation required" >> "$GITHUB_STEP_SUMMARY"
+          echo "Today's podcast is already available or the daily start time has not arrived." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report failure
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh issue create --repo "$GITHUB_REPOSITORY" \
-            --title "Daily news run failed $(date -u +%F)" \
-            --body "See $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          TITLE="Daily news failed $(date +%F)"
 
-      - name: Keep workflow enabled
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/news.yml/enable" || true
+          EXISTING=$(gh issue list \
+            --repo "$GITHUB_REPOSITORY" \
+            --state open \
+            --limit 100 \
+            --json title \
+            --jq '.[].title' || true)
+
+          if ! echo "$EXISTING" | grep -Fxq "$TITLE"; then
+            gh issue create \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --body "Podcast generation failed. Another scheduled attempt will follow. Logs: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
+          fi
+
+          echo "Another scheduled check will retry if today's podcast is missing." >> "$GITHUB_STEP_SUMMARY"
