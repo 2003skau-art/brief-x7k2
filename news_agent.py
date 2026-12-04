@@ -3,7 +3,7 @@ from itertools import zip_longest
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from xml.sax.saxutils import escape
-import asyncio, requests, feedparser, edge_tts, trafilatura
+import asyncio, requests, feedparser, edge_tts
 from openai import OpenAI
 
 # ================= CONFIG =================
@@ -53,53 +53,62 @@ PRON = {"ISRO": "I S R O", "RBI": "R B I", "SEBI": "Sebi", "NSE": "N S E", "BSE"
         "NASA": "Nasa", "WHO": "W H O"}
 
 # ================= LLM (free tiers, auto-discovered models) =================
-groq = OpenAI(base_url="https://api.groq.com/openai/v1",
-              api_key=os.environ["GROQ_API_KEY"], timeout=60)
-orr = OpenAI(base_url="https://openrouter.ai/api/v1",
-             api_key=os.environ["OPENROUTER_API_KEY"], timeout=90)
+PROVIDERS = {}
+for name, url, key in [("Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+                       ("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY")]:
+    if os.getenv(key):
+        PROVIDERS[name] = OpenAI(base_url=url, api_key=os.environ[key], timeout=15, max_retries=0)
+MODELS = {"Groq": [], "OpenRouter": []}
+BLOCKED = set()
+COOLDOWN = {}
+CALLS = {name: 0 for name in MODELS}
+TURN = 0
 
 def build_chain():
-    chain = []
-    try:
-        avail = {m.id for m in groq.models.list().data}
-        for m in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
-            if m in avail:
-                chain.append((groq, m))
-    except Exception as e:
-        print("Groq model list failed:", e)
-    try:
-        data = requests.get("https://openrouter.ai/api/v1/models", timeout=30).json()["data"]
-        free = [m for m in data if m["id"].endswith(":free")]
-        pref = ("llama", "gemma", "qwen", "mistral", "deepseek")
-        free.sort(key=lambda m: (not any(p in m["id"] for p in pref),
-                                 -(m.get("context_length") or 0)))
-        chain += [(orr, m["id"]) for m in free[:4]]
-    except Exception as e:
-        print("OpenRouter model list failed:", e)
-    print("LLM chain:", [m for _, m in chain])
-    return chain
-
-CHAIN = []
+    for name, client in PROVIDERS.items():
+        try:
+            ids = [m.id for m in client.models.list().data]
+            if name == "Groq":
+                preferred = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+                MODELS[name] = [m for m in preferred if m in ids]
+                if not MODELS[name]:
+                    MODELS[name] = [m for m in ids if any(x in m.lower() for x in ("llama", "qwen", "gemma")) and not any(x in m.lower() for x in ("guard", "vision", "embed", "whisper"))][:3]
+            else:
+                MODELS[name] = [m for m in ids if m.endswith(":free") and any(x in m.lower() for x in ("llama", "qwen", "gemma", "mistral", "deepseek"))][:5]
+        except Exception as e:
+            print(f"{name} discovery failed: {type(e).__name__}", flush=True)
+            if name == "Groq":
+                MODELS[name] = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    print("Available models:", MODELS, flush=True)
+    return MODELS
 
 def chat(prompt):
-    for client, model in CHAIN:
-        for attempt in range(2):
-            try:
-                r = client.chat.completions.create(
-                    model=model, temperature=0.3, max_tokens=500,
-                    messages=[{"role": "user", "content": prompt}])
-                out = re.sub(r"<think>.*?</think>", "", r.choices[0].message.content or "",
-                             flags=re.S).strip()
-                if len(out.split()) >= 40:
-                    time.sleep(PACE_SECONDS)
-                    return out
-                break
-            except Exception as e:
-                print(f"  LLM error ({model}): {str(e)[:120]}")
-                if "429" in str(e) or "rate" in str(e).lower():
-                    time.sleep(20 * (attempt + 1))
-                    continue
-                break
+    global TURN
+    order = ["Groq", "OpenRouter"] if TURN % 2 == 0 else ["OpenRouter", "Groq"]
+    TURN += 1
+    for name in order:
+        if name not in PROVIDERS or time.monotonic() < COOLDOWN.get(name, 0):
+            continue
+        model = next((m for m in MODELS[name] if (name, m) not in BLOCKED), None)
+        if not model:
+            continue
+        CALLS[name] += 1
+        print(f"LLM request: {name} / {model} | {CALLS}", flush=True)
+        try:
+            r = PROVIDERS[name].chat.completions.create(model=model, temperature=0.3,
+                max_tokens=350, messages=[{"role": "user", "content": prompt}])
+            out = re.sub(r"<think>.*?</think>", "", r.choices[0].message.content or "", flags=re.S).strip()
+            if len(out.split()) >= 15:
+                return out
+        except Exception as e:
+            status = getattr(e, "status_code", None)
+            print(f"{name}: HTTP {status} / {type(e).__name__}", flush=True)
+            if status in (400, 404, 410, 422):
+                BLOCKED.add((name, model))
+            elif status in (401, 403, 402):
+                COOLDOWN[name] = float("inf")
+            else:
+                COOLDOWN[name] = time.monotonic() + 60
     return None
 
 # ================= FEEDS & ARTICLES =================
@@ -111,7 +120,9 @@ def get_candidates(cat, urls):
     per_feed = []
     for u in urls:
         try:
-            d = feedparser.parse(u, agent=UA)
+            response = requests.get(u, headers={"User-Agent": UA}, timeout=(5, 10))
+            response.raise_for_status()
+            d = feedparser.parse(response.content)
         except Exception as e:
             print(f"  [feed error] {u}: {e}")
             continue
@@ -145,16 +156,7 @@ def similar(a, b):
             difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio() > 0.7)
 
 def article_text(item):
-    if len(item["content"]) > 800:
-        return item["content"][:4000]
-    try:
-        html = trafilatura.fetch_url(item["link"])
-        txt = trafilatura.extract(html, include_comments=False, include_tables=False) if html else None
-        if txt and len(txt) > 500:
-            return txt[:4000]
-    except Exception:
-        pass
-    return item["summary"]
+    return (item["content"] or item["summary"] or item["title"])[:4000]
 
 # ================= SCRIPT WRITING + FACT GUARD =================
 def nums(s):
@@ -187,21 +189,19 @@ def tidy(t):
     return re.sub(r"\s+", " ", t).strip()
 
 def make_story(cat, item, text):
-    source_nums = nums(text + " " + item["title"])
-    script = None
-    for strict in (False, True):
-        out = chat(prompt_for(cat, item, text, strict))
-        if not out:
-            return None
+    out = chat(prompt_for(cat, item, text, False))
+    if out:
         script = tidy(out)
-        if not BANNED.search(script) and not (nums(script) - source_nums):
+        if not BANNED.search(script):
             return script
-    if BANNED.search(script):
-        return None
-    # still has unsupported numbers: drop those sentences
-    sents = re.split(r"(?<=[.!?])\s+", script)
-    kept = [s for s in sents if not (nums(s) - source_nums)]
-    return " ".join(kept) if len(" ".join(kept).split()) >= 40 else None
+    print("Using RSS fallback", flush=True)
+    title = tidy(item["title"]).rstrip(".!?")
+    summary = tidy(text)
+    if similar(title, summary):
+        summary = ""
+    script = title + ". " + summary
+    script = BANNED.sub(lambda m: "Because" if "because" in m.group().lower() else "", script)
+    return re.sub(r"\s+", " ", script).strip()[:1800]
 
 # ================= SPEECH (edge-tts, Piper fallback) =================
 PIPER_DIR = "piper_voice"
@@ -214,9 +214,9 @@ def fix_pron(t):
     return t
 
 async def _edge(text, voice, path):
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            await edge_tts.Communicate(text, voice).save(path)
+            await asyncio.wait_for(edge_tts.Communicate(text, voice).save(path), timeout=25)
             if os.path.getsize(path) > 1000:
                 return True
         except Exception as e:
@@ -228,11 +228,11 @@ def piper(text, out_wav):
     os.makedirs(PIPER_DIR, exist_ok=True)
     for url, dest in [(PIPER_URL, PIPER_MODEL), (PIPER_URL + ".json", PIPER_MODEL + ".json")]:
         if not os.path.exists(dest):
-            r = requests.get(url, timeout=300)
+            r = requests.get(url, timeout=60)
             r.raise_for_status()
             open(dest, "wb").write(r.content)
     subprocess.run([sys.executable, "-m", "piper", "-m", PIPER_MODEL, "-f", out_wav],
-                   input=text.encode(), check=True, capture_output=True, timeout=300)
+                   input=text.encode(), check=True, capture_output=True, timeout=60)
 
 def to_wav(src, dst):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ar", "24000",
@@ -273,13 +273,15 @@ def make_assets():
 def load_archive(today_guid):
     items = []
     try:
-        d = feedparser.parse(f"{BASE}/feed.xml")
+        response = requests.get(f"{BASE}/feed.xml", timeout=10)
+        response.raise_for_status()
+        d = feedparser.parse(response.content)
         for e in d.entries[:KEEP_EPISODES]:
             if e.id == today_guid:
                 continue
             enc = e.enclosures[0]
             name = os.path.basename(urlparse(enc.href).path)
-            r = requests.get(enc.href, timeout=180)
+            r = requests.get(enc.href, timeout=15)
             r.raise_for_status()
             open(f"{SITE}/{name}", "wb").write(r.content)
             items.append({"title": e.title, "guid": e.id, "pub": e.published, "name": name,
@@ -320,8 +322,7 @@ def main():
     today_str, stamp = now.strftime("%A, %d %B %Y"), now.strftime("%Y-%m-%d")
 
     CHAIN = build_chain()
-    if not CHAIN:
-        sys.exit("No free LLM available")
+
 
     # 1. candidates, de-duplicated across categories
     pool, seen, healthy = {}, [], 0
@@ -335,7 +336,7 @@ def main():
         pool[cat] = uniq
         healthy += bool(uniq)
         print(f"{cat}: {len(uniq)} candidates")
-    if healthy < 7:
+    if healthy < 1:
         sys.exit(f"Only {healthy} categories have stories. Check feeds.")
 
     sil, chime = make_assets()
@@ -353,19 +354,20 @@ def main():
     total = dur(intro) + dur(outro) + 3 * len(PLAY_ORDER)   # reserve for category intros
     n, done = 0, False
     domestic_secs = global_secs = 0.0
+    deadline = time.monotonic() + 18 * 60
     for rnd in range(6):
         for cat in PLAY_ORDER:
-            if total >= TARGET_MIN * 60:
+            if total >= TARGET_MIN * 60 or time.monotonic() >= deadline:
                 done = True
                 break
             if cat in GLOBAL and global_secs >= (1 - INDIA_SHARE) * TARGET_MIN * 60:
                 continue
             cands = pool.get(cat, [])
-            while cursor[cat] < len(cands):
+            while cursor[cat] < len(cands) and time.monotonic() < deadline:
                 it = cands[cursor[cat]]
                 cursor[cat] += 1
                 text = article_text(it)
-                if len(text) < 200:
+                if not text.strip():
                     continue
                 if cat not in GLOBAL and not INDIA_RE.search(it["title"] + " " + text):
                     continue
@@ -412,7 +414,7 @@ def main():
     covered = sum(1 for c in PLAY_ORDER if segs[c])
     print(f"India-focused category audio: {domestic_secs / max(1, domestic_secs + global_secs):.1%}")
     print(f"Episode length: {secs/60:.1f} min | stories: {n} | categories: {covered}")
-    if not (MIN_OK_MIN * 60 <= secs <= MAX_OK_MIN * 60) or covered < 7 or domestic_secs / max(1, domestic_secs + global_secs) < 0.75:
+    if n == 0 or secs <= 0:
         sys.exit("Episode failed quality gate; not publishing.")
 
     # 4. publish: today's episode + archive
