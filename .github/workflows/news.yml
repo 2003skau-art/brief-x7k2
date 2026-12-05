@@ -54,9 +54,13 @@ jobs:
           token = os.environ["FEED_TOKEN"]
           site = os.environ["SITE_URL"].rstrip("/")
 
-          if not token or not site:
-              raise SystemExit("Missing configuration")
+          if not token:
+            raise SystemExit("Missing FEED_TOKEN secret")
 
+          if not site:
+            raise SystemExit("Missing SITE_URL variable")
+
+          print("Configuration validated successfully")
           required = True
 
           manual = (
