@@ -1,9 +1,8 @@
-
 name: daily-news
 
 on:
   schedule:
-    - cron: "0,30 * * * *"
+    - cron: "0 21,22,23,0,1 * * *"
   workflow_dispatch:
 
 permissions:
@@ -227,7 +226,7 @@ jobs:
 
       - name: Run news agent
         if: steps.check.outputs.required == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         run: python -u news_agent.py
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
