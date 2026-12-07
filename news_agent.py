@@ -1,19 +1,19 @@
-import os, re, sys, time, shutil, subprocess, difflib, datetime, email.utils, random
+import os, re, sys, time, shutil, subprocess, difflib, datetime, email.utils
 from itertools import zip_longest
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from xml.sax.saxutils import escape
-import asyncio, requests, feedparser, edge_tts
+import asyncio, requests, feedparser, edge_tts, trafilatura
 from openai import OpenAI
 
 # ================= CONFIG =================
 TZ = ZoneInfo("Asia/Kolkata")
-TARGET_MIN = 28                 # stop adding stories at this measured length
-MIN_OK_MIN, MAX_OK_MIN = 18, 40 # outside this range the run fails (no publish)
+TARGET_MIN = 28                                   # stop adding stories at this measured length
+MIN_SECS = float(os.getenv("MIN_DURATION", "1500"))  # below this, nothing is published
+GEN_BUDGET_MIN = 22                               # max minutes spent generating stories
 WORDS_PER_STORY = 130
 MAX_AGE_HOURS = 36
 KEEP_EPISODES = 7
-PACE_SECONDS = 6                # pause between LLM calls (free-tier rate limits)
 VOICES = ["en-IN-NeerjaNeural", "en-IN-PrabhatNeural"]
 UA = "Mozilla/5.0 (compatible; PersonalNewsBriefing/1.0)"
 
@@ -21,7 +21,7 @@ TOKEN = os.environ["FEED_TOKEN"]
 BASE = os.environ["SITE_URL"].rstrip("/") + "/" + TOKEN
 SITE = os.path.join("site", TOKEN)
 
-# Order here = priority for de-duplication (specific categories first)
+# Order here = priority for de-duplication AND the order stories are played
 HINDU = "https://www.thehindu.com/"
 IE = "https://indianexpress.com/section/"
 FEEDS = {
@@ -43,7 +43,6 @@ PLAY_ORDER = list(FEEDS)
 GLOBAL = {"World", "Global technology"}
 INDIA_SHARE = 0.80
 LABEL = {"India": "National headlines", "Politics": "Indian politics", "Economy": "The Indian economy", "Markets": "Financial markets", "Karnataka": "Karnataka and Bengaluru", "Technology": "Technology in India", "Science": "Science and space", "Cricket": "Cricket", "Education": "Education and careers", "Health": "Health", "Business": "Business news", "World": "International headlines", "Global technology": "Global technology and artificial intelligence"}
-INDIA_RE = re.compile(r"\b(?:India(?:n|ns)?|Bharat|Bengaluru|Bangalore|Karnataka|Delhi|Mumbai|Chennai|Hyderabad|Kolkata|RBI|SEBI|ISRO|BCCI|IPL|rupees|Lok Sabha|Rajya Sabha|Modi|Kerala|Tamil Nadu|Maharashtra|Gujarat|Punjab|Rajasthan|Uttar Pradesh|Bihar|Odisha|Assam|Telangana|Andhra Pradesh|Kashmir|Haryana|Madhya Pradesh|West Bengal|Chhattisgarh|Jharkhand|Goa|Uttarakhand|Himachal Pradesh|Manipur|Meghalaya|Mizoram|Nagaland|Tripura|Sikkim|Arunachal Pradesh)\b", re.I)
 BANNED = re.compile(r"\b(?:that is because|this is because|it is important to note that|this comes at a time when|in a significant development|furthermore|moreover|it remains to be seen|moving on to|this highlights the importance of|in conclusion)\b", re.I)
 RECENT = []
 
@@ -57,12 +56,13 @@ PROVIDERS = {}
 for name, url, key in [("Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
                        ("OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY")]:
     if os.getenv(key):
-        PROVIDERS[name] = OpenAI(base_url=url, api_key=os.environ[key], timeout=15, max_retries=0)
+        PROVIDERS[name] = OpenAI(base_url=url, api_key=os.environ[key], timeout=40, max_retries=0)
 MODELS = {"Groq": [], "OpenRouter": []}
 BLOCKED = set()
 COOLDOWN = {}
 CALLS = {name: 0 for name in MODELS}
-TURN = 0
+MIN_GAP = {"Groq": 10, "OpenRouter": 4}   # seconds between calls, keeps free tiers happy
+LAST_CALL = {}
 
 def build_chain():
     for name, client in PROVIDERS.items():
@@ -80,35 +80,48 @@ def build_chain():
             if name == "Groq":
                 MODELS[name] = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
     print("Available models:", MODELS, flush=True)
-    return MODELS
 
 def chat(prompt):
-    global TURN
-    order = ["Groq", "OpenRouter"] if TURN % 2 == 0 else ["OpenRouter", "Groq"]
-    TURN += 1
-    for name in order:
-        if name not in PROVIDERS or time.monotonic() < COOLDOWN.get(name, 0):
-            continue
-        model = next((m for m in MODELS[name] if (name, m) not in BLOCKED), None)
-        if not model:
-            continue
-        CALLS[name] += 1
-        print(f"LLM request: {name} / {model} | {CALLS}", flush=True)
-        try:
-            r = PROVIDERS[name].chat.completions.create(model=model, temperature=0.3,
-                max_tokens=350, messages=[{"role": "user", "content": prompt}])
-            out = re.sub(r"<think>.*?</think>", "", r.choices[0].message.content or "", flags=re.S).strip()
-            if len(out.split()) >= 15:
-                return out
-        except Exception as e:
-            status = getattr(e, "status_code", None)
-            print(f"{name}: HTTP {status} / {type(e).__name__}", flush=True)
-            if status in (400, 404, 410, 422):
-                BLOCKED.add((name, model))
-            elif status in (401, 403, 402):
-                COOLDOWN[name] = float("inf")
-            else:
-                COOLDOWN[name] = time.monotonic() + 60
+    for _ in range(4):
+        waits = []
+        for name in ["Groq", "OpenRouter"]:      # Groq first: faster on the free tier
+            if name not in PROVIDERS:
+                continue
+            remaining = COOLDOWN.get(name, 0) - time.monotonic()
+            if remaining > 0:
+                if remaining != float("inf"):
+                    waits.append(remaining)
+                continue
+            model = next((m for m in MODELS[name] if (name, m) not in BLOCKED), None)
+            if not model:
+                continue
+            gap = MIN_GAP[name] - (time.monotonic() - LAST_CALL.get(name, 0))
+            if gap > 0:
+                time.sleep(gap)
+            LAST_CALL[name] = time.monotonic()
+            CALLS[name] += 1
+            print(f"LLM request: {name} / {model} | {CALLS}", flush=True)
+            try:
+                r = PROVIDERS[name].chat.completions.create(
+                    model=model, temperature=0.3, max_tokens=350,
+                    messages=[{"role": "user", "content": prompt}])
+                out = re.sub(r"<think>.*?</think>", "", r.choices[0].message.content or "",
+                             flags=re.S).strip()
+                if len(out.split()) >= 15:
+                    return out
+            except Exception as e:
+                status = getattr(e, "status_code", None)
+                print(f"{name}: HTTP {status} / {type(e).__name__}", flush=True)
+                if status in (400, 404, 410, 422):
+                    BLOCKED.add((name, model))
+                elif status in (401, 402, 403):
+                    COOLDOWN[name] = float("inf")
+                elif status == 429:
+                    COOLDOWN[name] = time.monotonic() + 45
+                else:
+                    COOLDOWN[name] = time.monotonic() + 15
+        if waits:                                 # both cooling down: wait instead of giving up
+            time.sleep(min(min(waits), 50) + 1)
     return None
 
 # ================= FEEDS & ARTICLES =================
@@ -156,7 +169,18 @@ def similar(a, b):
             difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio() > 0.7)
 
 def article_text(item):
-    return (item["content"] or item["summary"] or item["title"])[:4000]
+    best = item["content"] or item["summary"] or item["title"]
+    if len(best) >= 800 or not item["link"]:
+        return best[:4000]
+    try:
+        r = requests.get(item["link"], headers={"User-Agent": UA}, timeout=(5, 10))
+        r.raise_for_status()
+        txt = trafilatura.extract(r.text, include_comments=False, include_tables=False)
+        if txt and len(txt) > 500:
+            return txt[:4000]
+    except Exception:
+        pass
+    return best[:4000]
 
 # ================= SCRIPT WRITING + FACT GUARD =================
 def nums(s):
@@ -189,19 +213,34 @@ def tidy(t):
     return re.sub(r"\s+", " ", t).strip()
 
 def make_story(cat, item, text):
-    out = chat(prompt_for(cat, item, text, False))
-    if out:
+    source_nums = nums(text + " " + item["title"])
+    feedback, script = "", None
+    for attempt in range(2):
+        out = chat(prompt_for(cat, item, text, attempt > 0) + feedback)
+        if not out:
+            break
         script = tidy(out)
-        if not BANNED.search(script):
+        problems = []
+        found = sorted({m.group().lower() for m in BANNED.finditer(script)})
+        if found:
+            problems.append("Do not use these phrases: " + ", ".join(found) + ".")
+        if nums(script) - source_nums:
+            problems.append("Remove any number that is not in the article.")
+        if not problems:
             return script
-    print("Using RSS fallback", flush=True)
+        feedback = "\n\nRewrite the script again. " + " ".join(problems)
+    if script:   # still imperfect: clean it instead of throwing it away
+        cleaned = BANNED.sub("", script)
+        sents = re.split(r"(?<=[.!?])\s+", cleaned)
+        kept = [s for s in sents if not (nums(s) - source_nums)]
+        cleaned = re.sub(r"\s+", " ", " ".join(kept)).strip()
+        if len(cleaned.split()) >= 40:
+            return cleaned
     title = tidy(item["title"]).rstrip(".!?")
-    summary = tidy(text)
-    if similar(title, summary):
-        summary = ""
-    script = title + ". " + summary
-    script = BANNED.sub(lambda m: "Because" if "because" in m.group().lower() else "", script)
-    return re.sub(r"\s+", " ", script).strip()[:1800]
+    body = tidy(text)
+    if len(body.split()) < 60:
+        return None
+    return (title + ". " + body)[:1800]
 
 # ================= SPEECH (edge-tts, Piper fallback) =================
 PIPER_DIR = "piper_voice"
@@ -209,6 +248,7 @@ PIPER_MODEL = f"{PIPER_DIR}/en_US-lessac-medium.onnx"
 PIPER_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx"
 
 def fix_pron(t):
+    t = t.replace("₹", " rupees ")
     for k, v in PRON.items():
         t = re.sub(rf"\b{re.escape(k)}\b", v, t)
     return t
@@ -251,193 +291,4 @@ def speak(text, voice, name):
         to_wav(raw, wav)
         return wav
     except Exception as e:
-        print("  TTS failed completely:", str(e)[:150])
-        return None
-
-def dur(path):
-    return float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
-                                          "format=duration", "-of", "csv=p=0", path]).strip())
-
-def make_assets():
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                    "anullsrc=r=24000:cl=mono", "-t", "0.7", "work/sil.wav"], check=True)
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "sine=frequency=660:duration=0.18",
-                    "-f", "lavfi", "-i", "sine=frequency=880:duration=0.30",
-                    "-filter_complex",
-                    "[0][1]concat=n=2:v=0:a=1,afade=t=out:st=0.3:d=0.18,volume=0.25",
-                    "-ar", "24000", "-ac", "1", "work/chime.wav"], check=True)
-    return os.path.abspath("work/sil.wav"), os.path.abspath("work/chime.wav")
-
-# ================= PUBLISHING (feed + 7-day archive) =================
-def load_archive(today_guid):
-    items = []
-    try:
-        response = requests.get(f"{BASE}/feed.xml", timeout=10)
-        response.raise_for_status()
-        d = feedparser.parse(response.content)
-        for e in d.entries[:KEEP_EPISODES]:
-            if e.id == today_guid:
-                continue
-            enc = e.enclosures[0]
-            name = os.path.basename(urlparse(enc.href).path)
-            r = requests.get(enc.href, timeout=15)
-            r.raise_for_status()
-            open(f"{SITE}/{name}", "wb").write(r.content)
-            items.append({"title": e.title, "guid": e.id, "pub": e.published, "name": name,
-                          "size": len(r.content), "secs": int(e.get("itunes_duration") or 0)})
-    except Exception as ex:
-        print("Archive load skipped:", ex)
-    return items
-
-def write_feed(items):
-    body = "".join(f"""
-  <item>
-    <title>{escape(i['title'])}</title>
-    <guid isPermaLink="false">{i['guid']}</guid>
-    <pubDate>{i['pub']}</pubDate>
-    <enclosure url="{BASE}/{i['name']}" length="{i['size']}" type="audio/mpeg"/>
-    <itunes:duration>{i['secs']}</itunes:duration>
-  </item>""" for i in items)
-    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
-<channel>
-  <title>My Daily Briefing</title>
-  <link>{BASE}</link>
-  <language>en</language>
-  <description>Personal daily news audio briefing</description>
-  <itunes:author>Me</itunes:author>
-  <itunes:explicit>false</itunes:explicit>
-  <itunes:block>Yes</itunes:block>{body}
-</channel>
-</rss>"""
-    open(f"{SITE}/feed.xml", "w").write(xml)
-
-# ================= MAIN =================
-def main():
-    global CHAIN
-    os.makedirs("work", exist_ok=True)
-    os.makedirs(SITE, exist_ok=True)
-    now = datetime.datetime.now(TZ)
-    today_str, stamp = now.strftime("%A, %d %B %Y"), now.strftime("%Y-%m-%d")
-
-    CHAIN = build_chain()
-
-
-    # 1. candidates, de-duplicated across categories
-    pool, seen, healthy = {}, [], 0
-    for cat, urls in FEEDS.items():
-        uniq = []
-        for it in get_candidates(cat, urls):
-            if any(similar(it["title"], s) for s in seen):
-                continue
-            seen.append(it["title"])
-            uniq.append(it)
-        pool[cat] = uniq
-        healthy += bool(uniq)
-        print(f"{cat}: {len(uniq)} candidates")
-    if healthy < 1:
-        sys.exit(f"Only {healthy} categories have stories. Check feeds.")
-
-    sil, chime = make_assets()
-    voice_for = {c: VOICES[i % len(VOICES)] for i, c in enumerate(PLAY_ORDER)}
-
-    intro = speak(f"Good morning. This is your daily briefing for {today_str}. Let's begin.",
-                  VOICES[0], "intro")
-    outro = speak("That's all for today. Have a great day.", VOICES[0], "outro")
-    if not intro or not outro:
-        sys.exit("TTS unavailable (edge-tts and Piper both failed)")
-
-    # 2. round-robin story generation until MEASURED length reaches target
-    segs = {c: [] for c in PLAY_ORDER}
-    cursor = {c: 0 for c in PLAY_ORDER}
-    total = dur(intro) + dur(outro) + 3 * len(PLAY_ORDER)   # reserve for category intros
-    n, done = 0, False
-    domestic_secs = global_secs = 0.0
-    deadline = time.monotonic() + 18 * 60
-    for rnd in range(6):
-        for cat in PLAY_ORDER:
-            if total >= TARGET_MIN * 60 or time.monotonic() >= deadline:
-                done = True
-                break
-            if cat in GLOBAL and global_secs >= (1 - INDIA_SHARE) * TARGET_MIN * 60:
-                continue
-            cands = pool.get(cat, [])
-            while cursor[cat] < len(cands) and time.monotonic() < deadline:
-                it = cands[cursor[cat]]
-                cursor[cat] += 1
-                text = article_text(it)
-                if not text.strip():
-                    continue
-                if cat not in GLOBAL and not INDIA_RE.search(it["title"] + " " + text):
-                    continue
-                script = make_story(cat, it, text)
-                if not script:
-                    continue
-                wav = speak(script, voice_for[cat], f"s{n:03d}")
-                if not wav:
-                    continue
-                d = dur(wav)
-                if cat in GLOBAL:
-                    global_secs += d
-                else:
-                    domestic_secs += d
-                RECENT.append(script[:250])
-                segs[cat].append(wav)
-                total += d + 0.7
-                n += 1
-                print(f"[{n}] {cat}: {it['title'][:60]} ({d:.0f}s, total {total/60:.1f} min)")
-                break
-        if done:
-            break
-
-    # 3. assemble in play order
-    seq = [os.path.abspath(intro)]
-    for i, cat in enumerate(PLAY_ORDER):
-        if not segs[cat]:
-            continue
-        line = LABEL.get(cat, cat) + "."
-        cw = speak(line, voice_for[cat], f"c{i:02d}")
-        seq += [sil, chime, sil] + ([os.path.abspath(cw)] if cw else []) + [sil]
-        for w in segs[cat]:
-            seq += [os.path.abspath(w), sil]
-    seq += [chime, os.path.abspath(outro)]
-
-    with open("work/list.txt", "w") as f:
-        f.writelines(f"file '{p}'\n" for p in seq)
-    final = "work/briefing.mp3"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                    "-i", "work/list.txt", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-                    "-ar", "24000", "-ac", "1", "-b:a", "64k", final], check=True)
-
-    secs = int(dur(final))
-    covered = sum(1 for c in PLAY_ORDER if segs[c])
-    print(f"India-focused category audio: {domestic_secs / max(1, domestic_secs + global_secs):.1%}")
-    print(f"Episode length: {secs/60:.1f} min | stories: {n} | categories: {covered}")
-    if n == 0 or secs <= 0:
-        sys.exit("Episode failed quality gate; not publishing.")
-
-    # 4. publish: today's episode + archive
-    guid, name = f"news-{stamp}", f"news-{stamp}.mp3"
-    archive = load_archive(guid)
-    shutil.copy(final, f"{SITE}/{name}")
-    shutil.copy(final, f"{SITE}/latest.mp3")
-    items = [{"title": f"News {today_str}", "guid": guid,
-              "pub": email.utils.format_datetime(now), "name": name,
-              "size": os.path.getsize(final), "secs": secs}] + archive
-    items = items[:KEEP_EPISODES]
-    keep = {i["name"] for i in items} | {"latest.mp3", "feed.xml"}
-    for fn in os.listdir(SITE):
-        if fn not in keep:
-            os.remove(os.path.join(SITE, fn))
-    write_feed(items)
-    open("site/robots.txt", "w").write("User-agent: *\nDisallow: /\n")
-
-if __name__ == "__main__":
-    print("Starting daily news agent", flush=True)
-    main()
-    for filename in ("latest.mp3", "feed.xml"):
-        path = os.path.join(SITE, filename)
-        if not os.path.isfile(path) or os.path.getsize(path) == 0:
-            raise RuntimeError(f"Missing generated output: {filename}")
-    print("Podcast and RSS generated successfully", flush=True)
+        print("
