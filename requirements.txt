@@ -3,4 +3,3 @@ feedparser
 edge-tts
 trafilatura
 openai
-piper-tts
