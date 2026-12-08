@@ -1,8 +1,9 @@
+
 name: daily-news
 
 on:
   schedule:
-    - cron: "0 21,22,23,0,1 * * *"
+    - cron: "0,30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -29,81 +30,76 @@ jobs:
       PYTHONUNBUFFERED: "1"
       MIN_DURATION: "1500"
       TARGET_DURATION: "1680"
-      FEED_TOKEN: ${{ secrets.FEED_TOKEN }}
-      SITE_URL: ${{ vars.SITE_URL }}
+      FEED_TOKEN: "daily-news-briefing"
+      SITE_URL: "https://2003skau-art.github.io/brief-x7k2"
 
     steps:
 
-      - name: Validate configuration
+      - name: Check daily start time
+        id: clock
         run: |
-          if [ -z "$FEED_TOKEN" ]; then
-            echo "::error::Missing FEED_TOKEN secret"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
 
-          if [ -z "$SITE_URL" ]; then
-            echo "::error::Missing SITE_URL variable"
-            exit 1
-          fi
+          now = datetime.now(ZoneInfo("Asia/Kolkata"))
+          manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
-          echo "Configuration validated successfully"
+          allowed = manual or (now.hour, now.minute) >= (2, 30)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"allowed={str(allowed).lower()}\n")
+              f.write(f"episode_date={now:%Y-%m-%d}\n")
+
+          print("Current IST time:", now)
+          print("Manual execution:", manual)
+          print("Generation allowed:", allowed)
+          PY
 
       - name: Install FFmpeg
+        if: steps.clock.outputs.allowed == 'true'
         timeout-minutes: 5
         run: |
-          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
 
-          ffmpeg -version | head -n 1
-
       - name: Check if today's complete podcast exists
+        if: steps.clock.outputs.allowed == 'true'
         id: check
         timeout-minutes: 3
+        env:
+          EPISODE_DATE: ${{ steps.clock.outputs.episode_date }}
         run: |
           python3 - <<'PY'
           import os
           import time
           import math
-          import datetime
+          import json
           import subprocess
           import urllib.request
           import xml.etree.ElementTree as ET
-          from zoneinfo import ZoneInfo
-
-          now = datetime.datetime.now(
-              ZoneInfo("Asia/Kolkata")
-          )
-
-          today = now.strftime("%Y-%m-%d")
-          expected_guid = f"news-{today}"
 
           token = os.environ["FEED_TOKEN"]
           site = os.environ["SITE_URL"].rstrip("/")
           minimum = float(os.environ["MIN_DURATION"])
+          today = os.environ["EPISODE_DATE"]
 
+          expected_guid = f"news-{today}"
           required = True
 
-          manual = (
-              os.environ.get("GITHUB_EVENT_NAME")
-              == "workflow_dispatch"
-          )
+          manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
-          if not manual and (now.hour, now.minute) < (2, 30):
-              required = False
-              print("Waiting until 2:30 AM IST")
+          if manual:
+              print("Manual run: forcing fresh generation")
 
-          if required:
+          else:
               try:
-                  feed_url = (
-                      f"{site}/{token}/feed.xml"
-                      f"?check={int(time.time())}"
-                  )
+                  feed_url = f"{site}/{token}/feed.xml?check={int(time.time())}"
 
-                  with urllib.request.urlopen(
-                      feed_url, timeout=20
-                  ) as response:
+                  with urllib.request.urlopen(feed_url, timeout=20) as response:
                       root = ET.fromstring(response.read())
 
                   for item in root.findall("./channel/item"):
@@ -118,9 +114,7 @@ jobs:
 
                       audio_url = enclosure.get("url", "")
 
-                      if not audio_url.startswith(
-                          f"{site}/{token}/"
-                      ):
+                      if not audio_url.startswith(f"{site}/{token}/"):
                           continue
 
                       separator = "&" if "?" in audio_url else "?"
@@ -132,47 +126,39 @@ jobs:
                               "-v", "error",
                               "-rw_timeout", "15000000",
                               "-select_streams", "a:0",
-                              "-show_entries", "format=duration",
-                              "-of",
-                              "default=noprint_wrappers=1:nokey=1",
+                              "-show_entries",
+                              "stream=codec_type:format=duration",
+                              "-of", "json",
                               audio_url
                           ],
                           capture_output=True,
                           text=True,
-                          timeout=60
+                          timeout=60,
+                          check=True
                       )
 
-                      if result.returncode != 0:
-                          print("Published audio could not be validated")
+                      data = json.loads(result.stdout)
+
+                      if not data.get("streams"):
                           continue
 
-                      duration = float(result.stdout.strip())
+                      duration = float(data["format"]["duration"])
 
-                      print(
-                          f"Published duration: "
-                          f"{duration / 60:.2f} minutes"
-                      )
+                      print(f"Published duration: {duration / 60:.2f} minutes")
 
                       if math.isfinite(duration) and duration >= minimum:
                           required = False
                           print("Today's complete podcast already exists")
                           break
 
-                      print("Published podcast is incomplete")
-                      print("A replacement will be generated")
+                      print("Existing podcast is incomplete")
 
               except Exception as exc:
-                  print(
-                      f"Published podcast check unsuccessful: "
-                      f"{type(exc).__name__}"
-                  )
+                  print("Published podcast unavailable or invalid:", type(exc).__name__)
                   print("Generation will be attempted")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(
-                  f"required={str(required).lower()}\n"
-              )
-              f.write(f"episode_date={today}\n")
+              f.write(f"required={str(required).lower()}\n")
 
           print("Generation required:", required)
           PY
@@ -198,6 +184,7 @@ jobs:
         if: steps.check.outputs.required == 'true'
         timeout-minutes: 5
         run: |
+          python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -m pip install piper-tts || true
 
@@ -226,37 +213,23 @@ jobs:
 
       - name: Run news agent
         if: steps.check.outputs.required == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 30
         run: python -u news_agent.py
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 
       - name: Verify generated podcast
         if: steps.check.outputs.required == 'true'
         id: verify
         timeout-minutes: 5
         env:
-          EPISODE_DATE: ${{ steps.check.outputs.episode_date }}
+          EPISODE_DATE: ${{ steps.clock.outputs.episode_date }}
         run: |
-          set -e
-
-          AUDIO="site/$FEED_TOKEN/latest.mp3"
-          FEED="site/$FEED_TOKEN/feed.xml"
-
-          if [ ! -s "$AUDIO" ]; then
-            echo "::error::Podcast audio missing or empty"
-            exit 1
-          fi
-
-          if [ ! -s "$FEED" ]; then
-            echo "::error::RSS feed missing or empty"
-            exit 1
-          fi
-
           python - <<'PY'
           import os
           import math
+          import json
           import subprocess
           import xml.etree.ElementTree as ET
           from pathlib import Path
@@ -270,14 +243,21 @@ jobs:
           audio = folder / "latest.mp3"
           feed = folder / "feed.xml"
 
-          def get_duration(path):
+          if not audio.is_file() or audio.stat().st_size == 0:
+              raise SystemExit("Podcast audio missing or empty")
+
+          if not feed.is_file() or feed.stat().st_size == 0:
+              raise SystemExit("RSS feed missing or empty")
+
+          def validate_audio(path):
               result = subprocess.run(
                   [
                       "ffprobe",
                       "-v", "error",
-                      "-show_entries", "format=duration",
-                      "-of",
-                      "default=noprint_wrappers=1:nokey=1",
+                      "-select_streams", "a:0",
+                      "-show_entries",
+                      "stream=codec_type:format=duration",
+                      "-of", "json",
                       str(path)
                   ],
                   capture_output=True,
@@ -286,25 +266,38 @@ jobs:
                   timeout=60
               )
 
-              duration = float(result.stdout.strip())
+              data = json.loads(result.stdout)
+
+              if not data.get("streams"):
+                  raise SystemExit("No audio stream found")
+
+              duration = float(data["format"]["duration"])
 
               if not math.isfinite(duration) or duration < minimum:
                   raise SystemExit(
-                      f"Incomplete podcast: "
-                      f"{duration / 60:.2f} minutes. "
+                      f"Incomplete podcast: {duration / 60:.2f} minutes. "
                       f"Minimum required: {minimum / 60:.0f} minutes."
                   )
 
+              subprocess.run(
+                  [
+                      "ffmpeg",
+                      "-v", "error",
+                      "-xerror",
+                      "-i", str(path),
+                      "-map", "0:a:0",
+                      "-f", "null", "-"
+                  ],
+                  check=True,
+                  timeout=120
+              )
+
               return duration
 
-          duration = get_duration(audio)
-
-          print(f"Actual duration: {duration / 60:.2f} minutes")
-          print(f"Minimum duration: {minimum / 60:.0f} minutes")
-          print(f"Target duration: {target / 60:.0f} minutes")
-          print(f"Audio size: {audio.stat().st_size / 1000000:.2f} MB")
+          duration = validate_audio(audio)
 
           root = ET.parse(feed).getroot()
+
           expected = f"news-{os.environ['EPISODE_DATE']}"
 
           item = next(
@@ -316,7 +309,7 @@ jobs:
           )
 
           if item is None:
-              raise SystemExit("Today's episode is missing from RSS")
+              raise SystemExit("Today's episode missing from RSS")
 
           enclosure = item.find("enclosure")
 
@@ -327,38 +320,150 @@ jobs:
           base = os.environ["SITE_URL"].rstrip("/") + "/" + token + "/"
 
           if not audio_url.startswith(base):
-              raise SystemExit("RSS audio URL is incorrect")
+              raise SystemExit("Incorrect RSS audio URL")
 
-          filename = Path(
-              unquote(urlsplit(audio_url).path)
-          ).name
-
+          filename = Path(unquote(urlsplit(audio_url).path)).name
           episode_audio = folder / filename
 
           if not episode_audio.is_file():
-              raise SystemExit("RSS episode audio file missing")
+              raise SystemExit("RSS episode audio missing")
 
-          episode_duration = get_duration(episode_audio)
+          if episode_audio != audio:
+              episode_duration = validate_audio(episode_audio)
+          else:
+              episode_duration = duration
 
-          subprocess.run(
-              [
-                  "ffmpeg",
-                  "-v", "error",
-                  "-xerror",
-                  "-i", str(episode_audio),
-                  "-map", "0:a:0",
-                  "-f", "null", "-"
-              ],
-              check=True,
-              timeout=120
-          )
-
+          print(f"Actual duration: {duration / 60:.2f} minutes")
+          print(f"Target duration: {target / 60:.0f} minutes")
+          print(f"Audio size: {audio.stat().st_size / 1000000:.2f} MB")
           print("Audio decoding validation passed")
           print("RSS validation passed")
-          print("Podcast is ready for publication")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"duration={episode_duration / 60:.2f}\n")
+          PY
+
+      - name: Create website homepage
+        if: steps.check.outputs.required == 'true'
+        env:
+          EPISODE_DATE: ${{ steps.clock.outputs.episode_date }}
+          EPISODE_DURATION: ${{ steps.verify.outputs.duration }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from html import escape
+
+          token = escape(os.environ["FEED_TOKEN"])
+          date = escape(os.environ["EPISODE_DATE"])
+          duration = escape(os.environ["EPISODE_DURATION"])
+
+          html = f"""
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+            <title>Daily News Podcast</title>
+
+            <style>
+              * {{ box-sizing: border-box; }}
+
+              body {{
+                font-family: Arial, sans-serif;
+                background: #0f172a;
+                color: #f8fafc;
+                max-width: 700px;
+                margin: 40px auto;
+                padding: 20px;
+                line-height: 1.6;
+              }}
+
+              .episode {{
+                background: #1e293b;
+                padding: 24px;
+                border-radius: 16px;
+                margin-top: 24px;
+              }}
+
+              audio {{
+                width: 100%;
+                margin: 20px 0;
+              }}
+
+              .button {{
+                display: block;
+                padding: 14px;
+                margin-top: 12px;
+                border-radius: 8px;
+                background: #2563eb;
+                color: white;
+                text-decoration: none;
+                text-align: center;
+              }}
+
+              .muted {{ color: #94a3b8; }}
+            </style>
+          </head>
+
+          <body>
+
+            <h1>Daily News Podcast</h1>
+
+            <p class="muted">
+              Your AI-powered India-focused daily news briefing.
+            </p>
+
+            <div class="episode">
+
+              <h2>Latest Episode</h2>
+
+              <p>Date: {date}</p>
+              <p>Duration: {duration} minutes</p>
+
+              <audio controls preload="none">
+                <source src="{token}/latest.mp3?v={date}"
+                        type="audio/mpeg">
+                Your browser does not support audio playback.
+              </audio>
+
+              <a class="button"
+                 href="{token}/latest.mp3?v={date}"
+                 download="daily-news-{date}.mp3">
+                 Download MP3
+              </a>
+
+              <a class="button"
+                 href="{token}/feed.xml">
+                 RSS Podcast Feed
+              </a>
+
+            </div>
+
+            <p class="muted">
+              Automatically generated every day.
+              Scheduled generation begins at 2:30 AM IST.
+            </p>
+
+            <p class="muted">
+              AI-generated news summaries may contain inaccuracies.
+            </p>
+
+          </body>
+          </html>
+          """
+
+          Path("site").mkdir(exist_ok=True)
+
+          Path("site/index.html").write_text(
+              html,
+              encoding="utf-8"
+          )
+
+          Path("site/.nojekyll").touch()
+
+          print("Website homepage created successfully")
           PY
 
       - name: Upload GitHub Pages artifact
@@ -397,19 +502,123 @@ jobs:
         uses: actions/deploy-pages@v4
         timeout-minutes: 5
 
+      - name: Verify live website and podcast
+        if: success() && steps.check.outputs.required == 'true'
+        timeout-minutes: 5
+        env:
+          EPISODE_DATE: ${{ steps.clock.outputs.episode_date }}
+        run: |
+          python - <<'PY'
+          import os
+          import time
+          import math
+          import json
+          import subprocess
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          site = os.environ["SITE_URL"].rstrip("/")
+          token = os.environ["FEED_TOKEN"]
+          expected = f"news-{os.environ['EPISODE_DATE']}"
+          minimum = float(os.environ["MIN_DURATION"])
+
+          for attempt in range(1, 7):
+              try:
+                  stamp = int(time.time())
+
+                  with urllib.request.urlopen(
+                      f"{site}/?v={stamp}", timeout=15
+                  ) as response:
+                      homepage = response.read().decode("utf-8")
+
+                  if "Daily News Podcast" not in homepage:
+                      raise ValueError("Homepage not updated")
+
+                  with urllib.request.urlopen(
+                      f"{site}/{token}/feed.xml?v={stamp}",
+                      timeout=15
+                  ) as response:
+                      root = ET.fromstring(response.read())
+
+                  item = next(
+                      (
+                          entry for entry in root.findall("./channel/item")
+                          if entry.findtext("guid") == expected
+                      ),
+                      None
+                  )
+
+                  if item is None:
+                      raise ValueError("Today's live episode missing")
+
+                  enclosure = item.find("enclosure")
+
+                  if enclosure is None:
+                      raise ValueError("Live RSS enclosure missing")
+
+                  audio_url = enclosure.get("url", "")
+
+                  if not audio_url.startswith(f"{site}/{token}/"):
+                      raise ValueError("Invalid live audio URL")
+
+                  separator = "&" if "?" in audio_url else "?"
+
+                  result = subprocess.run(
+                      [
+                          "ffprobe",
+                          "-v", "error",
+                          "-rw_timeout", "15000000",
+                          "-select_streams", "a:0",
+                          "-show_entries",
+                          "stream=codec_type:format=duration",
+                          "-of", "json",
+                          audio_url + separator + f"v={stamp}"
+                      ],
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                      timeout=25
+                  )
+
+                  data = json.loads(result.stdout)
+                  duration = float(data["format"]["duration"])
+
+                  if not data.get("streams"):
+                      raise ValueError("Live audio stream missing")
+
+                  if not math.isfinite(duration) or duration < minimum:
+                      raise ValueError("Live podcast is incomplete")
+
+                  print("Live homepage verified")
+                  print("Live RSS feed verified")
+                  print(f"Live podcast duration: {duration / 60:.2f} minutes")
+                  break
+
+              except Exception as exc:
+                  print(f"Live verification attempt {attempt}: {type(exc).__name__}")
+
+                  if attempt == 6:
+                      raise SystemExit("Live publication verification failed")
+
+                  time.sleep(10)
+          PY
+
       - name: Report successful publication
-        if: success() && steps.check.outputs.required == 'true' && (steps.deploy.outcome == 'success' || steps.deploy_retry.outcome == 'success' || steps.deploy_final.outcome == 'success')
+        if: success() && steps.check.outputs.required == 'true'
         run: |
           echo "## Daily podcast published successfully" >> "$GITHUB_STEP_SUMMARY"
-          echo "Published at: $(date '+%d-%m-%Y %I:%M %p %Z')" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published: $(date '+%d-%m-%Y %I:%M %p %Z')" >> "$GITHUB_STEP_SUMMARY"
           echo "Duration: ${{ steps.verify.outputs.duration }} minutes" >> "$GITHUB_STEP_SUMMARY"
-          echo "Further scheduled runs will check for this episode." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Open podcast website]($SITE_URL/)" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Listen to MP3]($SITE_URL/$FEED_TOKEN/latest.mp3)" >> "$GITHUB_STEP_SUMMARY"
+          echo "[RSS subscription]($SITE_URL/$FEED_TOKEN/feed.xml)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report skipped generation
-        if: success() && steps.check.outputs.required == 'false'
+        if: success() && (steps.clock.outputs.allowed == 'false' || steps.check.outputs.required == 'false')
         run: |
           echo "## No generation required" >> "$GITHUB_STEP_SUMMARY"
-          echo "Today's complete podcast already exists or the daily start time has not arrived." >> "$GITHUB_STEP_SUMMARY"
+          echo "Today's podcast is already complete or the scheduled start time has not arrived." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report failure
         if: failure()
@@ -429,8 +638,8 @@ jobs:
             gh issue create \
               --repo "$GITHUB_REPOSITORY" \
               --title "$TITLE" \
-              --body "Podcast generation or deployment failed. Another scheduled attempt will follow. Logs: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
+              --body "Podcast generation, deployment or verification failed. Logs: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
           fi
 
-          echo "## Podcast generation or deployment failed" >> "$GITHUB_STEP_SUMMARY"
-          echo "Another scheduled attempt will follow." >> "$GITHUB_STEP_SUMMARY"
+          echo "## Podcast workflow failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "The next scheduled run will check whether generation is required." >> "$GITHUB_STEP_SUMMARY"
